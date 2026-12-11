@@ -79,10 +79,12 @@ class ToolRuntime:
             service = args["service"]
             if not isinstance(service, str) or not spec.allows_service(service):
                 raise Refused("forbidden", "service is not allowed by this flavour")
-            check_save_to(args.get("save_to"))  # a malformed save_to costs no token
+            target = check_save_to(args.get("save_to"))  # a malformed save_to costs no token
             # save_to writes and $file reads: the flavour's tools allow them, not only its file policy.
-            if args.get("save_to") is not None and "file_write" not in spec.tools:
-                raise Refused("forbidden", "save_to writes a file, and this flavour has no file_write")
+            if target is not None:
+                write_tool = "file_write_bytes" if target.get("format") == "png" else "file_write"
+                if write_tool not in spec.tools:
+                    raise Refused("forbidden", f"save_to writes a file, and this flavour has no {write_tool}")
             if has_references(args.get("arguments")) and not {"file_read", "file_read_bytes"} & spec.tools:
                 raise Refused("forbidden", "a $file reference reads a file, and this flavour has neither "
                               "file_read nor file_read_bytes")
@@ -109,7 +111,7 @@ class ToolRuntime:
             # the file_write tool (the assignment owns its lifecycle): a save that lands as the
             # assignment stops is waited for and reported through on_cancelled_result, so it counts
             # as a write before the Pirate answers. Inline answers stay within the tool result limit.
-            return await call_service(files.tools, args["arguments"], args.get("save_to"), send, deadline,
+            return await call_service(files.tools, args["arguments"], target, send, deadline,
                                       max_inline_answer=MAX_TOOL_RESULT - 4096, settle_save=True,
                                       on_late_save=on_cancelled_result)
         raise Refused("invalid_request", "unknown tool")

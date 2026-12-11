@@ -145,7 +145,14 @@ def _credentials(ctx, pirate):
             match = re.match(r"\s*LoadCredential\s*=\s*(.*?)\s*$", line)
             if match:
                 found = found + [match.group(1)] if match.group(1) else []
-    if not found:
+    try:
+        config = json.loads(pirate.config.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        config = None
+    if isinstance(config, dict) and config.get("provider") == "script":
+        if found:
+            raise boring_deploy.Failure(f"{pirate.unit}: script takes no LoadCredential=")
+    elif not found:
         raise boring_deploy.Failure(f"{pirate.unit} has no LoadCredential=")
     return found
 

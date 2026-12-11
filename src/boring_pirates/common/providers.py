@@ -3,6 +3,7 @@
 A Pirate names its provider at the top of config.json. Its folder supplies:
 
     NAME                          "mistral"
+    NEEDS_KEY                     defaults to True; local providers may opt out
     settings(raw, flavour) -> dict     the flavour's block named after the provider
                                   (its API's settings under its own names), checked;
                                   {} when the block is absent
@@ -20,17 +21,22 @@ A Pirate names its provider at the top of config.json. Its folder supplies:
 common/ never reads a provider's block itself: it hands it over and shows what
 settings() returned. The conversation is kept in the chat-message shape
 (system, user, assistant with tool_calls, tool with tool_call_id); a provider
-whose API differs translates in its folder (every provider so far speaks
-chat completions over HTTP: common/chat.py).
+whose API differs translates in its folder (openai/: the Responses API; anthropic/:
+the Messages API; both through common/chat.py's retries and budget with their own attempt).
 """
 from __future__ import annotations
 
+import asyncio
 import importlib
+from collections.abc import Callable
 from dataclasses import dataclass
 from types import ModuleType
-from typing import Any
+from typing import Any, TypeGuard
 
-KNOWN = ("mistral", "openai_compat")
+KNOWN = ("mistral", "openai_compat", "openai", "anthropic", "script")
+OPENAI_COMPLETION_WINDOWS = ("2h", "8h")
+REMOTE_CANCEL_SECONDS = 3.0
+RemoteObserver = Callable[[str, dict[str, str]], None]
 
 
 @dataclass(frozen=True)
@@ -42,11 +48,13 @@ class Turn:
     finish_reason: str     # "stop", "tool_calls", or the provider's reason for stopping early
     usage: dict[str, Any]
     model: str | None = None
+    diagnostics: str | None = None
 
 
 class ProviderFailure(Exception):
     """The provider gave no usable answer (after its own retries). The assignment
-    ends "failed" with reason provider_<reason>; detail goes to the transcript."""
+    ends "failed" with reason provider_<reason>; detail goes to the transcript.
+    An accepted request may still carry usage even without a usable answer."""
 
     REASONS = ("rate_limited", "unauthorized", "unavailable", "rejected", "timed_out", "invalid_response")
 
@@ -55,9 +63,27 @@ class ProviderFailure(Exception):
             raise ValueError(f"unknown provider failure {reason!r}")
         super().__init__(f"provider_{reason}: {detail}")
         self.reason, self.detail = reason, detail
+        self.usage: dict[str, Any] | None = None
+
+
+class ProviderCancelled(asyncio.CancelledError):
+    """Local cancellation after the provider accepted an asynchronous request."""
+
+    def __init__(self, usage: dict[str, Any], *args: object):
+        super().__init__(*args)
+        self.usage = usage
+
+
+def valid_request_id(value: object) -> TypeGuard[str]:
+    return (isinstance(value, str) and value not in ("", ".", "..")
+            and value.isprintable() and not any(c.isspace() for c in value))
 
 
 def provider(name: object) -> ModuleType:
     if name not in KNOWN:
         raise ValueError(f"provider must be one of {list(KNOWN)}")
     return importlib.import_module(f"boring_pirates.{name}")
+
+
+def needs_key(name: object) -> bool:
+    return bool(getattr(provider(name), "NEEDS_KEY", True))

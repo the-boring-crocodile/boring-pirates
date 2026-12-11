@@ -44,3 +44,24 @@ def test_install_default_flavour_parses_with_compat_settings(host, tmp_path):
     assert parsed.provider_endpoint == "http://model.example.test:11434/v1"
     assert parsed.profiles["default"].settings == {
         "max_tokens": 2048, "keep_reasoning": False, "reasoning_effort": "none"}
+
+
+def test_openai_takes_no_endpoint_and_installs_its_block(host, tmp_path):
+    assert host.install.provider_endpoint("openai", "") is None
+    assert host.install.provider_endpoint("openai", "https://gateway.example.test/v1/") == "https://gateway.example.test/v1"
+    path = installed(host, tmp_path)
+    old = json.loads(path.read_text())
+    site = host.install.site_document(host.release, name="mo", home=tmp_path/"home", provider="openai",
+                                      model="gpt-6-luna", authority=old["service_authority"])
+    assert "provider_endpoint" not in site
+    assert site["profiles"]["default"]["openai"] == {"max_output_tokens": 8192}
+
+
+def test_anthropic_takes_no_endpoint_and_installs_its_block(host, tmp_path):
+    assert host.install.provider_endpoint("anthropic", "") is None
+    path = installed(host, tmp_path)
+    old = json.loads(path.read_text())
+    site = host.install.site_document(host.release, name="mo", home=tmp_path/"home", provider="anthropic",
+                                      model="claude-haiku-5-5", authority=old["service_authority"])
+    assert "provider_endpoint" not in site
+    assert site["profiles"]["default"]["anthropic"] == {"max_tokens": 32000}

@@ -26,7 +26,7 @@ from boring_pirates.common.history import FileHistory, prune
 from boring_pirates.common.ipc import Pirate, exchange, settings
 from boring_pirates.common.runtime import ToolRuntime
 from boring_worker_kit.outcomes import Refused
-from boring_pirates.common.providers import Turn
+from boring_pirates.common.providers import ProviderFailure, Turn
 from boring_pirates.mistral import provider as mistral
 from boring_pirates.mistral.provider import MistralProvider
 
@@ -105,6 +105,14 @@ def answer(text):
                 {"prompt_tokens": 1, "completion_tokens": 1}, "m")
 
 
+def metered_answer(text, *, written, reasoning, dropped):
+    return replace(answer(text), usage={"prompt_tokens": 30, "completion_tokens": 8,
+                                        "prompt_tokens_details": {"cached_tokens": 7},
+                                        "cache_write_tokens": written,
+                                        "completion_tokens_details": {"reasoning_tokens": reasoning},
+                                        "thinking_dropped": dropped})
+
+
 def tool_call(cid, name, **args):
     return Turn({"role": "assistant", "content": None}, [{"id": cid, "name": name, "arguments": args}],
                 "", "tool_calls", {}, "m")
@@ -134,7 +142,7 @@ def make_site(root: Path, profiles=None, **overrides) -> Path:
         (root / name).mkdir(exist_ok=True)
     (root / "history").mkdir(mode=0o700, exist_ok=True)
     (root / "context" / "INSTRUCTIONS.md").write_text("Stay inside checkout.")
-    for provider in ("mistral", "openai_compat"):  # in $CREDENTIALS_DIRECTORY, as LoadCredential= puts it
+    for provider in ("mistral", "openai_compat", "openai", "anthropic"):  # in $CREDENTIALS_DIRECTORY, as LoadCredential= puts it
         (root / "context" / f"{provider}-api-key").write_text("synthetic")
     (root / "context" / "descriptor.json").write_text(json.dumps({
         "id": "parrot", "name": "Parrot", "description": "test", "capabilities": [], "workspace_scope": "work"}))
@@ -232,7 +240,7 @@ class ConfigTest(TempCase):
             ({}, {"alpha": {**good, "temperature": 0.1}}, "unknown settings"),
             ({}, {"alpha": {**good, "max_output_tokens": 10}}, "unknown settings"),
             ({"provider": None}, None, "names its provider at the top"),
-            ({"provider": "openai"}, None, "provider must be one of"),
+            ({"provider": "examplecorp"}, None, "provider must be one of"),
             ({"retention_seconds": 9}, None, "retention_seconds"),
             ({"client_uids": []}, None, "client_uids"),
         ]
@@ -648,6 +656,41 @@ class AssignmentTest(TempCase):
         self.assertEqual(last["kind"], "outcome")
         return last["data"]["state"], last["data"]["reason"]
 
+    def assert_usage(self, result, **expected):
+        self.assertEqual({key: value for key, value in result["usage"].items() if key in expected}, expected)
+
+    async def test_run_usage_sums_reported_counts(self):
+        result = await self.run_with(Script(metered_answer("", written=5, reasoning=2, dropped=1),
+                                            metered_answer("ok", written=10, reasoning=3, dropped=2)))
+        self.assertEqual(result["state"], "completed")
+        self.assert_usage(result, model_calls=2, input_tokens=60, output_tokens=16, cached_input_tokens=14,
+                          cache_write_input_tokens=15, reasoning_tokens=5, thinking_dropped=3)
+
+    async def test_run_usage_preserves_reported_zeroes(self):
+        result = await self.run_with(Script(metered_answer("ok", written=0, reasoning=0, dropped=0)))
+        self.assert_usage(result, cache_write_input_tokens=0, reasoning_tokens=0, thinking_dropped=0)
+
+    async def test_run_usage_is_unknown_when_counts_are_not_reported(self):
+        result = await self.run_with(Script(answer("ok")))
+        self.assertEqual(result["state"], "completed")
+        self.assert_usage(result, input_tokens=1, output_tokens=1, cached_input_tokens=None,
+                          cache_write_input_tokens=None, reasoning_tokens=None, thinking_dropped=None)
+
+    async def test_run_usage_stays_unknown_if_any_turn_omits_a_count(self):
+        partial = metered_answer("", written=0, reasoning=0, dropped=0)
+        partial.usage["completion_tokens_details"] = {}
+        result = await self.run_with(Script(metered_answer("", written=5, reasoning=2, dropped=1), partial,
+                                            metered_answer("ok", written=10, reasoning=3, dropped=2)))
+        self.assert_usage(result, model_calls=3, cache_write_input_tokens=15, reasoning_tokens=None,
+                          thinking_dropped=3)
+
+    async def test_run_usage_is_unknown_after_an_unanswered_call(self):
+        result = await self.run_with(Script(metered_answer("", written=5, reasoning=2, dropped=1),
+                                            ProviderFailure("unavailable", "synthetic outage")))
+        self.assertEqual((result["state"], result["reason"]), ("failed", "provider_unavailable"))
+        self.assert_usage(result, model_calls=1, input_tokens=None, output_tokens=None, cached_input_tokens=None,
+                          cache_write_input_tokens=None, reasoning_tokens=None, thinking_dropped=None)
+
     async def test_mistral_edit_journey(self):
         (self.root / "checkout" / "note.txt").write_text("initial")
         initial = hashlib.sha256(b"initial").hexdigest()
@@ -781,7 +824,7 @@ class AssignmentTest(TempCase):
         first, second = client.requests
         self.assertEqual((first["temperature"], first["reasoning_effort"]), (0.05, "low"))
         self.assertRegex(first["prompt_cache_key"], r"^[0-9a-f]{32}$")
-        self.assertEqual(first["prompt_cache_key"], second["prompt_cache_key"])  # one key per run
+        self.assertEqual(first["prompt_cache_key"], second["prompt_cache_key"])  # every turn shares the key
         plain = FakeMistral([mistral_answer("stop", "ok")])
         await self.run_with(MistralProvider("model-a", plain))
         self.assertNotIn("temperature", plain.requests[0])
@@ -897,7 +940,9 @@ class AssignmentTest(TempCase):
     async def test_model_failures_are_outcomes(self):
         loop = [tool_call(str(i), "file_list", root="work", path=".") for i in range(3)]
         result = await self.run_with(Script(*loop), max_turns=2)
-        self.assertEqual((result["state"], result["reason"], result["answer"]), ("incomplete", "turn_limit", None))
+        self.assertEqual((result["state"], result["reason"]), ("incomplete", "turn_limit"))
+        self.assertIn("2 tool calls", result["answer"])
+        self.assertIn("no progress text", result["answer"])
         self.assertEqual(result["usage"]["model_calls"], 2)
         self.assertEqual(self.trail()[-1]["data"], {"state": "incomplete", "reason": "turn_limit"})
         truncated = MistralProvider("model-a", FakeMistral([mistral_answer("length", "partial")]))
@@ -912,6 +957,16 @@ class AssignmentTest(TempCase):
         self.assertEqual((result["state"], result["reason"]), ("timed_out", "deadline"))
         self.assertEqual(self.last_outcome(), ("timed_out", "deadline"))
         self.assertIsNone(result["usage"]["input_tokens"])  # the unanswered call's usage is unknown
+
+    async def test_turn_limit_keeps_the_last_nonempty_progress_within_the_byte_limit(self):
+        for progress in ("Verified the first record.", "ä" * 20000):
+            first = replace(tool_call("1", "file_list", root="work", path="."), text=progress)
+            second = tool_call("2", "file_list", root="work", path=".")
+            result = await self.run_with(Script(first, second), max_turns=2)
+            self.assertEqual((result["state"], result["reason"]), ("incomplete", "turn_limit"))
+            self.assertIn(progress[:20], result["answer"])
+            self.assertLessEqual(len(result["answer"].encode()), assignment.MAX_ANSWER)
+            self.assertEqual("update truncated" in result["answer"], len(progress.encode()) > assignment.MAX_ANSWER)
 
     async def test_disabled_tool_is_a_tool_refusal(self):
         result = await self.run_with(Script(tool_call("1", "file_write", root="work", path="x", content="y",

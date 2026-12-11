@@ -1,7 +1,7 @@
 # Boring Pirates
 
 A Pirate is a local AI agent that a Pond can give work to. Each Pirate is one
-instance bound to one AI provider (Mistral or an OpenAI-compatible server), running under its own Unix
+instance bound to one provider, running under its own Unix
 account with its own home, handbook and work folder. It serves one or more
 **flavours**: configurations of that provider's models with their own
 handbook, tools and budgets. A Pond agent hands a flavour an assignment as
@@ -81,11 +81,11 @@ or [the result](#a-run-and-its-result).
 
 All Pirates on a host run the same code from `/opt/boring-pirates`. That keeps
 one maintained runtime, but makes an update a shared interruption: finish or
-stop assignments on all affected Pirates first. Read the 0.4.0 notes on the
+stop assignments on all affected Pirates first. Read the 0.4.1 notes on the
 [releases page](https://github.com/the-boring-crocodile/boring-pirates/releases),
 then run the update block in one shell.
 
-    V=0.4.0
+    V=0.4.1
     f=boring-pirates-$V-linux-x86_64.tar.gz
     u=https://github.com/the-boring-crocodile/boring-pirates/releases/download/v$V
     mkdir -p ~/Downloads && cd ~/Downloads &&
@@ -163,16 +163,20 @@ How deploy, rollback and uninstall work: [boring-deploy](https://github.com/the-
 
 ## Providers
 
-Both providers speak chat completions over HTTP (HTTPX): Mistral's API, and
-for openai_compat an operator-configured OpenAI-compatible chat server,
-including Ollama. Network routing, authentication and transport
-protection belong to that endpoint's deployment.
+Four HTTP providers: Mistral's API and, for openai_compat, an
+operator-configured OpenAI-compatible chat server such as Ollama, both by chat
+completions; openai, OpenAI's own API by its Responses endpoint (its current
+models call tools only there); and anthropic, Claude by Anthropic's Messages API. Network routing, authentication and transport
+protection belong to that endpoint's deployment. The fifth provider,
+`script`, runs an administrator-installed local program in Bubblewrap.
 
 For a local server, installation accepts --provider openai_compat,
 --endpoint http://model-server.example.test:11434/v1 and --model MODEL.
 The endpoint is required for openai_compat and refused for Mistral. Without
 --key-file, the compatible provider gets a nonempty local credential placeholder;
-an existing credential is retained. Servers requiring a real key use --key-file.
+an existing credential is retained. Servers requiring a real key use --key-file. --provider openai and --provider
+anthropic take the key like Mistral (typed, or --key-file). Set an endpoint
+only when routing them through a compatible gateway.
 Flavours, settings and failure behavior: [CONFIGURATION](docs/CONFIGURATION.md).
 
 ## What a flavour can do
@@ -249,7 +253,7 @@ The result:
 | `answer` | the model's final text: a **claim** |
 | `write_actions`, `write_actions_count` | the first 32 successful file-tool writes (`file_write`, `file_patch`, `file_write_bytes`, a `service_call` answer saved to a file), with root, path, bytes, SHA-256: **evidence** of those, not of everything: changes made through `exec` or a service's own effects are not in it |
 | `tool_errors`, `tool_errors_count` | the first 32 failed tool calls |
-| `usage` | tokens (input, output, cached), turns, tool calls, finish reason |
+| `usage` | input, output and cached-input tokens; `cache_write_input_tokens`, `reasoning_tokens`, and dropped thinking blocks (`thinking_dropped`); turns, tool calls, finish reason. Missing input/output counts default to zero on answered calls. Cached-input, cache-write, reasoning and dropped-thinking totals are `null` if any answered turn lacks a valid count from the adapter for that field. An unanswered provider call makes all six totals `null`. See [run usage](docs/CONFIGURATION.md#run-usage). |
 | `elapsed_seconds` | wall time |
 | `overrides_used`, `system_sha256` | whether the run brought overrides; the hash of the system message the model got |
 
@@ -263,9 +267,11 @@ failure stops a run before its next tool call.
 
 The package: `boring_pirates/common/` (everything provider-independent: the
 model loop, tools, limits, profiles, IPC) and one folder per provider
-(boring_pirates/mistral/ and boring_pirates/openai_compat/), each a few
-settings and request fields over the one HTTP transport in common/chat.py. A
-new provider is a new folder.
+(boring_pirates/mistral/, boring_pirates/openai_compat/,
+boring_pirates/openai/ and boring_pirates/anthropic/) over the one HTTP transport in common/chat.py: the
+chat-completions two add a few settings and request fields; openai and anthropic
+translate the conversation to their APIs with their own attempt. A new provider is a
+new folder.
 
 `requirements.lock` pins every runtime dependency with hashes for Python 3.12
 to 3.14, Pond Common included (`scripts/lock.py --common-wheels <dist>`).

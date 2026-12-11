@@ -19,23 +19,23 @@ attrs==26.1.0 \
     # via
     #   jsonschema
     #   referencing
-boring-file-core==0.8.0 \
-    --hash=sha256:2dae4cf29898c6a8db52a4891e369b379e1dbd17440c31eba6355a4814623cff
+boring-file-core==0.8.1 \
+    --hash=sha256:604d82af52a0f3dd6400ce33437ba122b2787392ed6589f2c8219ce0bcced0de
     # via
     #   boring-pirates (pyproject.toml)
     #   boring-worker-kit
-boring-outcomes==0.8.0 \
-    --hash=sha256:edba55bc3c63f0d0b7f35ad7e5c0d0a55c57cdf92b33cc5a81795ec569c8c937
+boring-outcomes==0.8.1 \
+    --hash=sha256:11c9ee1a5ffa015ac819af98f616a5bd1d20c366f4cbeee8ec44a3bf85b7acbc
     # via
     #   boring-pirates (pyproject.toml)
     #   boring-worker-kit
-boring-registry==0.8.0 \
-    --hash=sha256:6cfe7ef6283fc0cb29caa97052bf50abbc7f949199b8b1e21377c5527795dbdf
+boring-registry==0.8.1 \
+    --hash=sha256:930a6587dba15f5b9a6f6ce2590dc34d1cfaa60c3bb42bbb6685ef26dad3b7fd
     # via
     #   boring-pirates (pyproject.toml)
     #   boring-worker-kit
-boring-worker-kit==0.8.0 \
-    --hash=sha256:e3b6e5dc2f23e9c72d774a1b738c932daf570935f7c3ec4a1d834bc09a211275
+boring-worker-kit==0.8.1 \
+    --hash=sha256:5e82d678672b9a93119a92fbfa33444fec495268be805d5e94eeb34ed9791146
     # via boring-pirates (pyproject.toml)
 certifi==2026.10.23 \
     --hash=sha256:a9895e6e2758b371e0545e321a3a8fd1fcfd9829ada8824a936dfb16aaaf36cd \

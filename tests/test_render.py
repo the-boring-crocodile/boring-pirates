@@ -361,7 +361,7 @@ def test_a_failed_socket_restart_is_finished_by_the_rerun(mo):
 
 
 @pytest.mark.parametrize("change, message", [
-    (lambda h: (h.config / "mo" / "config.json").write_text('{"provider": "openai"}'), "provider"),
+    (lambda h: (h.config / "mo" / "config.json").write_text('{"provider": "examplecorp"}'), "provider"),
     (lambda h: change_record(h, account="pirate mo"), "account"),
     (lambda h: change_record(h, account=["pirate-mo"]), "account"),
     (lambda h: change_record(h, groups="pond-engineering"), "groups"),

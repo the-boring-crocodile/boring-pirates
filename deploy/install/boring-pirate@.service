@@ -15,7 +15,7 @@ RuntimeDirectoryMode=0750
 StateDirectory=boring-pirate-@NAME@
 StateDirectoryMode=0700
 WorkingDirectory=@HOME@
-LoadCredential=@PROVIDER@-api-key:/etc/boring-pirates/@NAME@/credentials/@PROVIDER@-api-key
+@CREDENTIAL@
 ExecStart=@CODE@/current/bin/boring-pirate serve --config /etc/boring-pirates/@NAME@/config.json
 Restart=on-failure
 RestartSec=2

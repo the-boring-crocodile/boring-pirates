@@ -1,5 +1,7 @@
 """Real adapter/loop with synthetic HTTP: protocol, failure and cancellation."""
 import asyncio
+import base64
+from copy import deepcopy
 import json
 import time
 from unittest.mock import patch
@@ -8,10 +10,11 @@ import httpx
 import pytest
 
 from boring_pirates.common.providers import ProviderFailure
-from boring_pirates.common import chat, ipc
+from boring_pirates.common import chat, images, ipc
 from boring_pirates.openai_compat import provider as compat
 from boring_pirates.mistral import provider as mistral
 import test_pirates as base
+from test_shared_tools import png
 
 ENDPOINT = "http://model.example.test:11434/v1"
 
@@ -76,6 +79,122 @@ class AdapterTests(base.TempCase):
         self.assertTrue(body["stream"])  # streamed; this server answered with plain JSON, which is read as such
         self.assertEqual(body["stream_options"], {"include_usage": True})
 
+    async def test_view_image_attachment_uses_openai_form(self):
+        image = png(1, 1)
+        (self.config.checkout / "image.png").write_bytes(image)
+        tools = frozenset({"view_image"})
+        replies = [answer(None, [call(name="view_image", arguments='{"root":"work","path":"image.png"}')]),
+                   answer("looked")]
+        seen = []
+        def handler(request):
+            seen.append(json.loads(request.content))
+            return httpx.Response(200, json=replies.pop(0))
+        async with mocked(handler) as client:
+            provider = compat.OpenAICompatProvider("model-a", client, allowed_tools=tools)
+            result = await self.run_with(provider, tools=tools)
+        self.assertEqual((result["state"], result["answer"]), ("completed", "looked"))
+        url = "data:image/png;base64," + base64.b64encode(image).decode("ascii")
+        self.assertEqual(seen[1]["messages"][-1], {"role": "user", "content": [
+            {"type": "text", "text": "The image you asked to see: image.png"},
+            {"type": "image_url", "image_url": {"url": url}}]})
+
+    async def test_earlier_image_becomes_text_and_only_latest_is_sent(self):
+        first, second = png(1, 1), png(2, 2)
+        (self.config.checkout / "one.png").write_bytes(first)
+        (self.config.checkout / "two.png").write_bytes(second)
+        tools = frozenset({"view_image"})
+        replies = [answer(None, [call("one", "view_image", '{"root":"work","path":"one.png"}')]),
+                   answer(None, [call("two", "view_image", '{"root":"work","path":"two.png"}')]),
+                   answer("looked")]
+        seen = []
+        def handler(request):
+            seen.append(json.loads(request.content))
+            return httpx.Response(200, json=replies.pop(0))
+        async with mocked(handler) as client:
+            result = await self.run_with(compat.OpenAICompatProvider("model-a", client, allowed_tools=tools), tools=tools)
+        self.assertEqual((result["state"], result["answer"]), ("completed", "looked"))
+        first_url = "data:image/png;base64," + base64.b64encode(first).decode("ascii")
+        second_url = "data:image/png;base64," + base64.b64encode(second).decode("ascii")
+        self.assertEqual(seen[1]["messages"][-1]["content"][1],
+                         {"type": "image_url", "image_url": {"url": first_url}})
+        final = seen[2]["messages"]
+        image_messages = [m for m in final if m.get("role") == "user" and isinstance(m.get("content"), list)]
+        self.assertEqual(image_messages, [
+            {"role": "user", "content": [{"type": "text", "text": "The image you asked to see: one.png"},
+                                         {"type": "text", "text": images.NOTE}]},
+            {"role": "user", "content": [{"type": "text", "text": "The image you asked to see: two.png"},
+                                         {"type": "image_url", "image_url": {"url": second_url}}]}])
+        self.assertNotIn(first_url, json.dumps(final))
+        self.assertEqual([p for m in final if isinstance(m.get("content"), list)
+                          for p in m["content"] if p.get("type") == "image_url"],
+                         [{"type": "image_url", "image_url": {"url": second_url}}])
+
+    async def check_image_retry(self, streamed):
+        url = "data:image/png;base64," + base64.b64encode(png(1, 1)).decode("ascii")
+        messages = [{"role": "user", "content": "look"}]
+        images.attach(messages, "image.png", url)
+        original = deepcopy(messages)
+        seen = []
+        def handler(request):
+            self.assertEqual(messages, original)  # even during each attempt
+            seen.append(request.content)
+            if len(seen) < 3:
+                return httpx.Response(503)
+            if streamed:
+                return httpx.Response(200, headers={"content-type": "text/event-stream"},
+                                      content=sse(chunk({"content": "looked"}), chunk(reason="stop")))
+            return httpx.Response(200, json=answer("looked"))
+        with patch.object(chat, "BACKOFF_SECONDS", (.001, .002)):
+            async with mocked(handler) as client:
+                provider = compat.OpenAICompatProvider("model-a", client, allowed_tools=frozenset(),
+                                                      options={"stream": streamed})
+                turn = await provider.complete(messages)
+        self.assertEqual(turn.text, "looked")
+        self.assertEqual(messages, original)
+        self.assertEqual(len(seen), 3)
+        self.assertEqual(seen, [seen[0]] * 3)  # exact serialized bytes on every attempt
+        body = json.loads(seen[0])
+        self.assertEqual(body["stream"], streamed)
+        self.assertEqual(body["messages"], [original[0], {"role": "user", "content": [
+            {"type": "text", "text": "The image you asked to see: image.png"},
+            {"type": "image_url", "image_url": {"url": url}}]}])
+        self.assertEqual(original[-1]["content"][1], {"type": "image_url", "image_url": url})
+
+    async def test_image_on_retried_request(self):
+        await self.check_image_retry(False)
+
+    async def test_image_on_retried_streamed_request(self):
+        await self.check_image_retry(True)
+
+    async def test_image_objects_pass_through_and_conversion_does_not_mutate_messages(self):
+        object_part = {"type": "image_url", "image_url": {"url": "https://example.test/a.png", "detail": "low"}}
+        urls = ["https://example.test/b.png", "https://example.test/c.png"]
+        parts = [object_part] + [{"type": "image_url", "image_url": url} for url in urls]
+        messages = [{"role": "user", "content": parts}]
+        original = deepcopy(messages)
+        seen = []
+        def handler(request):
+            seen.append(json.loads(request.content))
+            return httpx.Response(200, json=answer())
+        async with mocked(handler) as client:
+            await compat.OpenAICompatProvider("model-a", client).complete(messages)
+        self.assertEqual(messages, original)
+        self.assertEqual(seen[0]["messages"][0]["content"], [object_part] + [
+            {"type": "image_url", "image_url": {"url": url}} for url in urls])
+
+    async def test_no_images_leaves_request_bytes_unchanged(self):
+        seen = []
+        def handler(request):
+            seen.append(request.content)
+            return httpx.Response(200, json=answer())
+        async with mocked(handler) as client:
+            await compat.OpenAICompatProvider("model-a", client, allowed_tools=frozenset()).complete([
+                {"role": "system", "content": "handbook"},
+                {"role": "user", "content": [{"type": "text", "text": "hello"}]}])
+        self.assertEqual(seen, [b'{"max_tokens":2048,"stream_options":{"include_usage":true},"model":"model-a",'
+                                b'"messages":[{"role":"system","content":"handbook"},'
+                                b'{"role":"user","content":[{"type":"text","text":"hello"}]}],"stream":true}'])
+
     async def test_multiple_calls_bad_json_and_missing_usage(self):
         raw = answer(None, [call(), call("two", arguments="{")])
         del raw["usage"]
@@ -97,6 +216,23 @@ class AdapterTests(base.TempCase):
         self.assertEqual((result["state"], result["answer"], result["tool_errors_count"]), ("completed", "corrected", 1))
         self.assertEqual(seen[1]["messages"][-1]["role"], "tool")
         self.assertIn("not valid JSON", seen[1]["messages"][-1]["content"])
+
+    async def test_nullable_type_list_is_opt_in_and_stays_local(self):
+        sent = {}
+        for opt_in in (False, True):
+            seen = []
+            def handler(request):
+                seen.append(json.loads(request.content))
+                return httpx.Response(200, json=answer())
+            async with mocked(handler) as client:
+                await compat.OpenAICompatProvider("model-a", client, allowed_tools=frozenset({"file_write"}),
+                    options={"nullable_type_list": opt_in}).complete([])
+            self.assertNotIn("nullable_type_list", seen[0])
+            sent[opt_in] = seen[0]["tools"][0]["function"]["parameters"]["properties"]["expected_sha256"]
+        self.assertEqual(sent[False]["anyOf"], [{"type": "string"}, {"type": "null"}])  # off: as before
+        self.assertNotIn("nullable_type_list", compat.settings({}, "test"))  # not set: settings as before
+        self.assertEqual(sent[True]["type"], ["string", "null"])
+        self.assertNotIn("anyOf", sent[True])
 
     async def test_reasoning_is_not_replayed_by_default_and_opt_in_is_explicit(self):
         for keep in (False, True):
@@ -303,7 +439,8 @@ def test_invalid_endpoints(endpoint):
 
 @pytest.mark.parametrize("options", [{"wat": 1}, {"max_tokens": True}, {"temperature": True},
     {"temperature": 3}, {"temperature": float("nan")}, {"top_p": -1}, {"seed": True},
-    {"seed": -1}, {"stop": []}, {"stop": [1]}, {"reasoning_effort": []}, {"keep_reasoning": "no"}])
+    {"seed": -1}, {"stop": []}, {"stop": [1]}, {"reasoning_effort": []}, {"keep_reasoning": "no"},
+    {"nullable_type_list": "yes"}, {"nullable_type_list": 1}])
 def test_invalid_settings(options):
     with pytest.raises(ValueError):
         compat.settings(options, "test")
