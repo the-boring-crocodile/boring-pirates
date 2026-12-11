@@ -31,7 +31,7 @@ from .limits import (MAX_ANSWER, MAX_CONTEXT, MAX_CONVERSATION, MAX_FRAME,
                      positive_seconds)
 from .overrides import Caps, apply as apply_overrides
 from .profiles import LAYOUT, ProfileSpec, parse_profiles
-from .providers import provider as provider_folder
+from .providers import needs_key, provider as provider_folder
 from .protocol_json import decode_object
 from .runtime import ToolRuntime
 from boring_worker_kit.settings import EnvironmentSettings
@@ -60,7 +60,7 @@ class Config:
     socket: Path
     checkout: Path
     history_dir: Path
-    key_file: Path | None  # None only for check-config outside the unit
+    key_file: Path | None  # None for keyless providers or checks outside the unit
     descriptor: dict
     default_timeout: float
     max_timeout: float
@@ -106,7 +106,7 @@ def settings(path: Path, *, environment: Mapping[str, str] | None = None, creden
     socket = unit_directory(environment, "RUNTIME_DIRECTORY") / SOCKET_NAME
     history_dir = unit_directory(environment, "STATE_DIRECTORY")
     key_file = None
-    if credential_loaded or environment.get("CREDENTIALS_DIRECTORY"):
+    if needs_key(raw["provider"]) and (credential_loaded or environment.get("CREDENTIALS_DIRECTORY")):
         key_file = unit_directory(environment, "CREDENTIALS_DIRECTORY") / f"{raw['provider']}-api-key"
     checkout = Path(raw["checkout"]).resolve(strict=True)
     history_dir, descriptor_file = history_dir.resolve(strict=True), Path(raw["descriptor_file"]).resolve(strict=True)
@@ -142,9 +142,14 @@ def settings(path: Path, *, environment: Mapping[str, str] | None = None, creden
                                     "provider_idle_timeout_seconds")
     if idle_timeout > request_timeout:
         raise ValueError("provider_idle_timeout_seconds exceeds provider_request_timeout_seconds")
+    profiles = parse_profiles(raw["profiles"], checkout, raw["provider"], protected=protected)
+    if raw["provider"] == "script":
+        for spec in profiles.values():
+            timeout = spec.settings["timeout_seconds"]
+            if timeout is not None and timeout > request_timeout:
+                raise ValueError(f"profile {spec.name}: script.timeout_seconds exceeds provider_request_timeout_seconds")
     return Config(raw["provider"], socket, checkout, history_dir, key_file, descriptor,
-                  default_timeout, max_timeout, retention, request_timeout,
-                  parse_profiles(raw["profiles"], checkout, raw["provider"], protected=protected), execution, authority,
+                  default_timeout, max_timeout, retention, request_timeout, profiles, execution, authority,
                   endpoint, idle_timeout, Caps.parse(raw.get("caps")))
 
 
@@ -331,7 +336,8 @@ class Pirate:
         spec = spec or own
         profile = spec.resolve(system)
         provider = self.providers[name]
-        if self.make_provider is not None and (spec.tools != own.tools or spec.options != own.options):
+        if self.make_provider is not None and (spec.tools != own.tools or spec.options != own.options
+                                               or spec.max_turns != own.max_turns and spec.provider == "script"):
             provider = self.make_provider(spec)
         system_sha256 = hashlib.sha256(profile.system_message().encode()).hexdigest()
         transcript = FileHistory(self.config.history_dir, job_id, name, uid, profile.spec.provider, profile.spec.model)
@@ -522,14 +528,20 @@ async def serve(config_path: Path) -> None:
         raise SystemExit("Pirate service must run as an ordinary user")
     not_dumpable()  # before the key is read
     config = settings(config_path)
-    if config.key_file is None:  # not reached: with the credential required, settings names the key
-        raise ValueError("no provider credential")
-    key = config.key_file.read_text().strip()
-    if not key:
-        raise ValueError("empty provider credential")
+    key = None
+    if needs_key(config.provider):
+        if config.key_file is None:
+            raise ValueError("no provider credential")
+        key = config.key_file.read_text().strip()
+        if not key:
+            raise ValueError("empty provider credential")
     folder = provider_folder(config.provider)
     client = folder.client(key, config.provider_request_timeout, endpoint=config.provider_endpoint)
     def make_provider(spec: ProfileSpec):
+        if spec.provider == "script":
+            return folder.Provider(spec.model, client, config.provider_request_timeout, spec.tools, spec.settings,
+                                   pirate=config.execution.name if config.execution else config.descriptor["id"],
+                                   flavour=spec.name, max_turns=spec.max_turns)
         return folder.Provider(spec.model, client, config.provider_request_timeout,
                                spec.tools, spec.settings, idle_timeout=config.provider_idle_timeout)
     pirate = Pirate(config, {name: make_provider(spec) for name, spec in config.profiles.items() if spec.active},
@@ -544,7 +556,10 @@ async def inspect_flavours(pirate: Pirate, folder, client) -> None:
     model cannot do what it allows is not offered (logged); warnings are logged;
     no answer from the provider is no reason to refuse."""
     for name, spec in list(pirate.flavours.items()):
-        problems, warnings, card = await folder.inspect(client, spec.model, spec.tools)
+        if spec.provider == "script":
+            problems, warnings, card = await folder.inspect(client, spec.model, spec.tools, spec.settings)
+        else:
+            problems, warnings, card = await folder.inspect(client, spec.model, spec.tools)
         for warning in warnings:
             log.warning("flavour %s: %s", name, warning)
         if problems:
@@ -600,6 +615,9 @@ def check_config(path: Path) -> dict:
     there; outside, it is absent and reported so). Raises on the first problem."""
     not_dumpable()  # the release check runs as the Pirate with its key, like serve
     config = settings(path, credential_loaded=False)
+    if config.provider == "script":
+        from ..script.sandbox import check_sandbox
+        check_sandbox()
     key = config.key_file if config.key_file is not None and config.key_file.exists() else None
     if key is not None and not key.read_text().strip():
         raise ValueError("empty provider credential")
@@ -609,8 +627,10 @@ def check_config(path: Path) -> dict:
             profile = spec.resolve()  # reads context and digest files now, as a run would
             flavours[name] = {"model": spec.model, "revision": profile.revision,
                               "context": list(profile.context_sources), "allowed_tools": sorted(spec.tools)}
-    return {"ok": True, "uid": os.getuid(), "provider": config.provider, "credential": "present" if key is not None
-            else "absent here (only inside the unit)", "provider_request_timeout_seconds": config.provider_request_timeout,
+    credential = "not required" if not needs_key(config.provider) else (
+        "present" if key is not None else "absent here (only inside the unit)")
+    return {"ok": True, "uid": os.getuid(), "provider": config.provider, "credential": credential,
+            "provider_request_timeout_seconds": config.provider_request_timeout,
             "provider_idle_timeout_seconds": config.provider_idle_timeout, "flavours": flavours,
             "inactive": sorted(n for n, s in config.profiles.items() if not s.active)}
 

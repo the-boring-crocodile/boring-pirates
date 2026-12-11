@@ -306,6 +306,34 @@ class SharedToolTest(ToolCase):
         self.assertFalse((self.config.checkout / 'o.txt').exists())
 
 
+    async def test_screenshot_png_save_obeys_binary_write_grant(self):
+        authority = AsyncMock()
+        authority.request.return_value = {'caller': 'pirate/parrot', 'token': 't',
+                                          'grant': {'name': 'canvas', 'url': 'https://canvas.test/mcp'}}
+        runtime = ToolRuntime(authority=authority)
+        self.addAsyncCleanup(runtime.close)
+        image = png(3, 2)
+        reply = {'mime_type': 'image/png', 'bytes': len(image), 'sha256': hashlib.sha256(image).hexdigest(),
+                 'data': base64.b64encode(image).decode()}
+        service = AsyncMock(return_value={'content': [{'type': 'text', 'text': json.dumps(reply)}]})
+        shot = tool_call('1', 'service_call', service='canvas', tool='web_screenshot', arguments={'inline': True},
+                         save_to={'root': 'work', 'path': 'shot.png', 'expected_sha256': None, 'format': 'png'})
+        denied = replace(self.spec, tools=frozenset({'service_call', 'file_write'}))
+        allowed = replace(self.spec, tools=frozenset({'service_call', 'file_write_bytes'}))
+        with patch.object(Services, 'call', service):
+            result = await self.run_script(Script(shot, answer('done')), runtime, spec=denied, timeout=30)
+            refused = next(row['data'] for row in self.trail() if row['kind'] == 'tool_result')
+            self.assertEqual(refused['refusal']['code'], 'forbidden')
+            authority.request.assert_not_awaited()
+            service.assert_not_awaited()
+            self.assertFalse((self.config.checkout / 'shot.png').exists())
+            self.job = 'b' * 32
+            result = await self.run_script(Script(shot, answer('done')), runtime, spec=allowed, timeout=30)
+        self.assertEqual((result['tool_errors_count'], result['write_actions_count']), (0, 1))
+        self.assertEqual((self.config.checkout / 'shot.png').read_bytes(), image)
+        self.assertNotIn(reply['data'], json.dumps(self.trail()))
+
+
 def png(width, height):
     import struct, zlib
     def chunk(kind, data):

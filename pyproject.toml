@@ -4,11 +4,11 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "boring-pirates"
-version = "0.4.0"
+version = "0.4.1"
 license = "AGPL-3.0-or-later"
 license-files = ["LICENSE", "COPYING.md"]
 requires-python = ">=3.12"
-dependencies = ["boring-outcomes>=0.8.0,<0.9", "httpx>=0.28,<0.29", "boring-file-core>=0.8.0,<0.9", "boring-worker-kit>=0.8.0,<0.9", "mcp>=2.2,<2.3", "httpx2>=2.13,<2.14", "boring-registry>=0.8.0,<0.9"]
+dependencies = ["boring-outcomes>=0.8.0,<0.9", "httpx>=0.28,<0.29", "boring-file-core>=0.8.0,<0.9", "boring-worker-kit>=0.8.1,<0.9", "mcp>=2.2,<2.3", "httpx2>=2.13,<2.14", "boring-registry>=0.8.0,<0.9"]
 
 [project.scripts]
 boring-pirate = "boring_pirates.common.ipc:main"
@@ -25,4 +25,7 @@ files = ["src/boring_pirates/common/runtime.py", "src/boring_pirates/common/file
          "src/boring_pirates/openai_compat/provider.py", "src/boring_pirates/common/streaming.py",
          "src/boring_pirates/common/chat.py", "src/boring_pirates/mistral/provider.py",
          "src/boring_pirates/common/hints.py", "src/boring_pirates/common/claims.py",
-         "src/boring_pirates/common/overrides.py"]
+         "src/boring_pirates/common/assignment.py",
+         "src/boring_pirates/common/overrides.py", "src/boring_pirates/openai/provider.py",
+         "src/boring_pirates/anthropic/provider.py", "src/boring_pirates/script/provider.py",
+         "src/boring_pirates/script/sandbox.py"]

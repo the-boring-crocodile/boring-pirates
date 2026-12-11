@@ -232,6 +232,10 @@ def parse_profiles(raw: object, checkout: Path, provider: object, *,
                    for key in ("max_service_calls", "write_reminder_after")}
         files_policy = FilePolicy.parse(value["files"]) if "files" in value else default_files(workdir)
         files_policy = protect_roots(name, files_policy, protected, checkout)
+        if provider == "script":
+            forbidden = (checkout, *protected, CREDENTIALS,
+                         *(root.path for root in files_policy.roots.values() if root.write))
+            folder.validate_profile(options, forbidden)
         specs[name] = ProfileSpec(
             name, value["active"], str(provider), model, workdir, files, frozenset(tools),
             positive_integer(value.get("max_turns", DEFAULT_MAX_TURNS), "max_turns"),

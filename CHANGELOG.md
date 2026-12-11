@@ -3,6 +3,68 @@
 Notable changes per release, newest first ([Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 [SemVer](https://semver.org/); tags `vX.Y.Z`, candidates `vX.Y.Z-rc.N`).
 
+## 0.4.1
+
+### Upgrading
+
+Update Pirates alongside Crocodile 0.5.1 in the same maintenance window
+to use the new shared service budget end to end. The optional `script`
+provider requires `/usr/bin/bwrap` on the Pirate host.
+
+### Changes
+
+- The keyless `script` provider runs administrator-installed programs in an
+  isolated Bubblewrap sandbox. Scripts request the existing Pirate tools
+  through a bounded JSON turn protocol. Tokens are zero.
+
+- Assignments that reach their turn limit return an incomplete answer with
+  tool and write counts and the last available assistant progress text.
+
+- Provider `openai`: OpenAI's API through its Responses endpoint, with tools,
+  images and reasoning carried between turns. Direct responses are not saved
+  at OpenAI; background mode stores response data there temporarily for
+  polling. The Pirate puts its opening instructions first so OpenAI can reuse
+  them across turns and keeps OpenAI's default prompt-cache policy. Key
+  `openai-api-key`; see CONFIGURATION, "OpenAI (Responses API)".
+- OpenAI flavours can opt into discounted `2h` or `8h` background completion
+  windows. Polling retries transient failures. The Pirate attempts cancellation
+  when a job stops or times out and logs cancellation failures. The transcript
+  records the response ID and window, and terminal failures keep any reported
+  tokens for cost accounting.
+- Provider `anthropic`: Claude through Anthropic's Messages API, with tools,
+  images, adaptive thinking steered by `effort`, and each turn's thinking sent
+  back unchanged. Key `anthropic-api-key`; see CONFIGURATION, "Anthropic
+  (Messages API)". HTTP 529 (overloaded) is retried like 503.
+- Anthropic flavours can opt into half-price Message Batches with `batch`.
+  Each model turn runs as its own batch, including turns with tools. Allow a
+  long job timeout and use a one-hour prompt cache. Polls and result downloads
+  retry transient failures and reject oversized responses. Submissions retry
+  only if no connection was made, to avoid duplicate charges. Failed attempts
+  to cancel an active batch are logged. The transcript records the batch ID
+  and custom ID of each answered batch turn for cost accounting. Discounted
+  batch and OpenAI background turns share a `usage.discount` record.
+- openai_compat also accepts `max_completion_tokens`. Set either that or
+  `max_tokens`. reasoning_effort takes the API's full set (minimal, xhigh and max added).
+- `service_call` can save verified inline PNG bytes with `save_to.format: "png"`.
+- openai_compat flavour option `nullable_type_list` (default false): sends an
+  argument that may be null as `"type": [X, "null"]` instead of `anyOf`, for
+  servers such as llama.cpp with Gemma 4 that otherwise let the model send only
+  X (a file creation then failed with expected_sha256 "null"). See
+  CONFIGURATION, "OpenAI-compatible chat servers".
+- `view_image` now works with llama-server: `openai_compat` sends `image_url`
+  as an object instead of a string.
+- Per-call overrides hold every provider's output limit to the Pirate's cap.
+- Providers `openai` and `mistral` key the prompt cache by the system message
+  (handbook or per-call replacement, plus the tool policy) instead of by the
+  system message and the prompt, so runs of one flavour share a key and a later
+  run can reuse the instructions an earlier run cached. Different system texts
+  still get different keys.
+- Run `usage` now includes totals for prompt-cache write tokens, reasoning
+  tokens and dropped thinking blocks. These and cache-read totals are `null`
+  if any answered turn lacks a valid count from the adapter for that field.
+  Missing input/output counts default to zero on answered calls; an
+  unanswered provider call makes all six totals `null`.
+
 ## 0.4.0 — 2026-11-19
 
 ### Upgrading

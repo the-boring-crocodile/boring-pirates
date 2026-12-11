@@ -10,9 +10,13 @@ import httpx
 
 from ..common import chat
 from ..common.limits import positive_integer
+from ..common.providers import Turn
+from .schemas import nullable_type_list
 
 NAME = "openai_compat"
-SETTINGS = {"max_tokens", "temperature", "top_p", "seed", "stop", "reasoning_effort", "keep_reasoning", "stream"}
+REASONING_EFFORTS = {"none", "minimal", "low", "medium", "high", "xhigh", "max"}  # the API's set; servers take subsets
+SETTINGS = {"max_tokens", "max_completion_tokens", "temperature", "top_p", "seed", "stop", "reasoning_effort", "keep_reasoning", "stream", "nullable_type_list"}
+LOCAL = ("keep_reasoning", "stream", "nullable_type_list")  # our settings, never sent to the server
 
 
 def validate_endpoint(value: object) -> str:
@@ -33,12 +37,19 @@ def settings(raw: object, flavour: str) -> dict[str, Any]:
     if not isinstance(raw, dict) or set(raw) - SETTINGS:
         raise ValueError(f"profile {flavour}: the openai_compat block takes {sorted(SETTINGS)}")
     prefix = f"profile {flavour}: openai_compat."
+    if raw.get("max_tokens") is not None and raw.get("max_completion_tokens") is not None:
+        raise ValueError(prefix + "max_tokens and max_completion_tokens: set one (reasoning models take the second)")
+    limit = "max_completion_tokens" if raw.get("max_completion_tokens") is not None else "max_tokens"
     result: dict[str, Any] = {
-        "max_tokens": positive_integer(raw.get("max_tokens", 2048), prefix + "max_tokens"),
+        limit: positive_integer(raw.get(limit, 2048), prefix + limit),
         "keep_reasoning": raw.get("keep_reasoning", False),
     }
     if type(result["keep_reasoning"]) is not bool:
         raise ValueError(prefix + "keep_reasoning must be true or false")
+    if raw.get("nullable_type_list") is not None:  # not set: the shared schemas unchanged (see schemas.py)
+        if type(raw["nullable_type_list"]) is not bool:
+            raise ValueError(prefix + "nullable_type_list must be true or false")
+        result["nullable_type_list"] = raw["nullable_type_list"]
     if raw.get("stream") is not None:  # not set: streamed; false: a server that cannot stream (no idle timeout)
         if type(raw["stream"]) is not bool:
             raise ValueError(prefix + "stream must be true or false")
@@ -62,8 +73,8 @@ def settings(raw: object, flavour: str) -> dict[str, Any]:
         result["stop"] = value
     if raw.get("reasoning_effort") is not None:
         value = raw["reasoning_effort"]
-        if not isinstance(value, str) or value not in {"none", "low", "medium", "high"}:
-            raise ValueError(prefix + "reasoning_effort must be none, low, medium or high")
+        if not isinstance(value, str) or value not in REASONING_EFFORTS:
+            raise ValueError(f"{prefix}reasoning_effort must be one of {sorted(REASONING_EFFORTS)}")
         result["reasoning_effort"] = value
     return result
 
@@ -76,11 +87,30 @@ def client(key: str, timeout: float, *, endpoint: object = None,
 class OpenAICompatProvider(chat.ChatProvider):
     settings = staticmethod(settings)
 
+    async def complete(self, messages: list[dict[str, Any]]) -> Turn:
+        # Chat Completions takes an object; keep the conversation's string form
+        # for other providers (including Mistral).
+        wire_messages = []
+        for message in messages:
+            content = message.get("content")
+            if isinstance(content, list):
+                parts = [
+                    {**part, "image_url": {"url": part["image_url"]}}
+                    if isinstance(part, dict) and part.get("type") == "image_url"
+                    and isinstance(part.get("image_url"), str) else part
+                    for part in content
+                ]
+                message = {**message, "content": parts}
+            wire_messages.append(message)
+        return await super().complete(wire_messages)
+
     def fields(self, messages: list[dict[str, Any]], streamed: bool) -> dict[str, Any]:
-        body = {k: v for k, v in self.options.items() if k not in ("keep_reasoning", "stream")}
+        body = {k: v for k, v in self.options.items() if k not in LOCAL}
         if streamed:
             body["stream_options"] = {"include_usage": True}
         selected = self.tools()
+        if selected and self.options.get("nullable_type_list", False):
+            selected = nullable_type_list(selected)
         if selected:
             body["tools"] = selected
         return body
