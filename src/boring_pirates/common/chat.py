@@ -10,24 +10,27 @@ fields its API takes, how its content becomes text, and its model card
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
-from collections.abc import Callable
-from typing import Any
+import logging
+from collections.abc import AsyncIterator, Awaitable, Callable
+from typing import Any, TypeVar
 
 import httpx
 
 from .limits import DEFAULT_PROVIDER_IDLE_SECONDS, DEFAULT_PROVIDER_TIMEOUT_SECONDS, positive_seconds
-from .providers import ProviderFailure, Turn
+from .providers import REMOTE_CANCEL_SECONDS, ProviderFailure, RemoteObserver, Turn
 from .streaming import Assembly, StreamError, plain_text
 from .tools import TOOLS
 
 RETRY_SECONDS = 60.0  # retries (no connection, 429/5xx) start only within this time of the call's start
 BACKOFF_SECONDS = (1.0, 16.0)  # first wait, longest wait; doubling
-RETRY_STATUS = {429, 500, 502, 503, 504}
+RETRY_STATUS = {429, 500, 502, 503, 504, 529}  # 529: Anthropic's overloaded
 CARD_SECONDS = 10.0  # the model card is asked once at start; no answer is no reason to wait
 ALL_TOOLS: frozenset[str] = frozenset(tool["name"] for tool in TOOLS)
 
 Text = Callable[[Any], str]
+T = TypeVar("T")
 
 
 def client(base: str, key: str, timeout: float, *,
@@ -46,7 +49,10 @@ def failure(error: Exception) -> ProviderFailure | None:
         status = error.response.status_code
         reason = ("unauthorized" if status in (401, 403) else "rate_limited" if status == 429
                   else "unavailable" if status >= 500 else "rejected")
-        words = error.response.text[:500].strip()  # the provider's own words, for the transcript
+        try:
+            words = error.response.text[:500].strip()  # the provider's own words, for the transcript
+        except httpx.ResponseNotRead:
+            words = ""  # a caller can reject an HTTP status without downloading its body
         return ProviderFailure(reason, f"HTTP {status}" + (f": {words}" if words else ""))
     if isinstance(error, (httpx.ConnectError, httpx.ConnectTimeout)):
         return ProviderFailure("unavailable", type(error).__name__)
@@ -55,6 +61,21 @@ def failure(error: Exception) -> ProviderFailure | None:
     if isinstance(error, httpx.TransportError):
         return ProviderFailure("unavailable", type(error).__name__)
     return None
+
+
+async def sse_data(response: httpx.Response, gap: float) -> AsyncIterator[str]:
+    """Read the data lines used by the provider streams, with a per-line idle limit."""
+    lines = response.aiter_lines()
+    while True:
+        try:
+            line = (await asyncio.wait_for(anext(lines), gap)).strip()
+        except StopAsyncIteration:
+            return
+        except asyncio.TimeoutError:
+            raise ProviderFailure("timed_out", f"stream silent for {gap:g} s "
+                                  "(provider_idle_timeout_seconds)") from None
+        if line.startswith("data:"):
+            yield line[5:].strip()
 
 
 async def attempt(client: httpx.AsyncClient, body: dict[str, Any], remaining: float, idle: float,
@@ -87,19 +108,7 @@ async def attempt(client: httpx.AsyncClient, body: dict[str, Any], remaining: fl
                 raise ProviderFailure("invalid_response", "expected a completion object")
             return value
         assembly = Assembly(text=text)
-        lines = response.aiter_lines()
-        while True:
-            try:
-                line = await asyncio.wait_for(lines.__anext__(), gap)
-            except StopAsyncIteration:
-                break
-            except asyncio.TimeoutError:
-                raise ProviderFailure("timed_out", f"stream silent for {gap:g} s "
-                                      "(provider_idle_timeout_seconds)") from None
-            line = line.strip()
-            if not line.startswith("data:"):
-                continue  # blank separators, comments (":"), event names
-            data = line[5:].strip()
+        async for data in sse_data(response, gap):
             if data == "[DONE]":
                 break
             try:
@@ -114,8 +123,47 @@ async def attempt(client: httpx.AsyncClient, body: dict[str, Any], remaining: fl
         await response.aclose()
 
 
+async def cancel_remote(cancel: Callable[[], Awaitable[str]], identifiers: dict[str, str],
+                        observe: RemoteObserver | None, cleanup_deadline: float | None,
+                        logger: logging.Logger) -> None:
+    """One bounded, unshielded cancellation attempt. Its reply is lifecycle data."""
+    end = asyncio.get_running_loop().time() + REMOTE_CANCEL_SECONDS
+    if cleanup_deadline is not None:
+        end = min(end, cleanup_deadline)
+    state = "unknown"
+    cause = None
+    try:
+        if end <= asyncio.get_running_loop().time():
+            cause = "cleanup deadline elapsed before request"
+        else:
+            async with asyncio.timeout_at(end):
+                state = await cancel()
+            if state == "unknown":
+                cause = "unrecognized cancellation reply"
+    except TimeoutError:
+        cause = "cancellation timed out"
+    except ProviderFailure as error:
+        # Keep HTTP status, never the upstream error body.
+        upstream = error.__cause__
+        cause = f"HTTP {upstream.response.status_code}" if isinstance(upstream, httpx.HTTPStatusError) else error.reason
+    except asyncio.CancelledError:
+        cause = "cancellation interrupted"
+        raise
+    finally:
+        detail = {**identifiers, "status": state}
+        if cause is not None:
+            detail["cause"] = cause
+            logger.warning("could not confirm remote cancellation for %s: %s", identifiers, cause)
+        if observe is not None:
+            try:
+                observe("provider_cancel_attempt", detail)
+            except (OSError, ValueError):
+                pass  # keep the original outcome; the assignment owner logged the ID
+
+
 async def completion(client: httpx.AsyncClient, body: dict[str, Any], seconds: float,
-                     idle: float = DEFAULT_PROVIDER_IDLE_SECONDS, text: Text = plain_text) -> dict[str, Any]:
+                     idle: float = DEFAULT_PROVIDER_IDLE_SECONDS, text: Text = plain_text,
+                     send: Callable[..., Any] | None = None) -> dict[str, Any]:
     """The completion body, within one absolute call budget of `seconds` (attempts and
     backoff included; cancellation propagates); a streamed call also fails after
     `idle` seconds without data.
@@ -124,6 +172,34 @@ async def completion(client: httpx.AsyncClient, body: dict[str, Any], seconds: f
     provider_request_timeout_seconds and the idle time catches a server that stopped.
     Retrying is a separate, shorter window: a new attempt starts only within
     RETRY_SECONDS of the call's start, and only before an answer began.
+
+    `send`: one attempt (default `attempt`, chat completions); a provider whose API
+    has another request and stream shape passes its own with the same arguments.
+    """
+    send_attempt = attempt if send is None else send
+
+    async def once(remaining: float) -> dict[str, Any]:
+        result: dict[str, Any] = await send_attempt(client, body, remaining, idle, text)
+        return result
+
+    return await with_retries(once, seconds)
+
+
+def connection_failed(error: httpx.HTTPError) -> bool:
+    return isinstance(error, (httpx.ConnectError, httpx.ConnectTimeout))
+
+
+def retryable(error: httpx.HTTPError) -> bool:
+    return (connection_failed(error)
+            or isinstance(error, httpx.HTTPStatusError) and error.response.status_code in RETRY_STATUS)
+
+
+async def with_retries(once: Callable[[float], Awaitable[T]], seconds: float, *,
+                       retry_if: Callable[[httpx.HTTPError], bool] = retryable) -> T:
+    """Share the call budget, retry window and backoff with other HTTP requests.
+
+    `once` receives the remaining budget and leaves HTTP errors for this loop to
+    classify. Callers can narrow the retry policy for requests with side effects.
     """
     loop = asyncio.get_running_loop()
     start = loop.time()
@@ -140,7 +216,7 @@ async def completion(client: httpx.AsyncClient, body: dict[str, Any], seconds: f
             raise ProviderFailure("timed_out", f"no complete answer within {seconds:g} s "
                                   "(provider_request_timeout_seconds)")
         try:
-            return await asyncio.wait_for(attempt(client, body, remaining, idle, text), remaining)
+            return await asyncio.wait_for(once(remaining), remaining)
         except asyncio.TimeoutError:
             # The whole budget ran out (idle gaps fail inside attempt): a timeout, even
             # when an earlier attempt failed for another reason.
@@ -150,9 +226,7 @@ async def completion(client: httpx.AsyncClient, body: dict[str, Any], seconds: f
             mapped = failure(error)
             if mapped is None:
                 raise
-            retry = (isinstance(error, (httpx.ConnectError, httpx.ConnectTimeout))
-                     or isinstance(error, httpx.HTTPStatusError) and error.response.status_code in RETRY_STATUS)
-            if not retry:
+            if not retry_if(error):
                 raise mapped from error
             last = mapped
             remaining = retry_until - loop.time()
@@ -233,6 +307,16 @@ def turn_of(body: Any, *, text: Text = plain_text, keep_reasoning: bool = False)
                     body.get("model") if isinstance(body.get("model"), str) else None)
     except (ValueError, KeyError, TypeError) as error:
         raise ProviderFailure("invalid_response", str(error)) from error
+
+
+def cache_key(messages: list[dict[str, Any]]) -> str:
+    """The `prompt_cache_key` the openai and mistral folders send: a hash of the
+    opening message alone, which the assignment loop makes the system message (the
+    handbook or its per-call replacement, plus the tool policy). The prompt is left
+    out, so every run of a flavour shares one key and the API can route it to the
+    cache an earlier run filled; another system text gets another key."""
+    opening = json.dumps(messages[:1], sort_keys=True, ensure_ascii=True, default=str)
+    return hashlib.sha256(opening.encode()).hexdigest()[:32]
 
 
 class ChatProvider:

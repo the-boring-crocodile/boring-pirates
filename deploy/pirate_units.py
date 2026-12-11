@@ -63,6 +63,11 @@ def _failure(message, hint=None):
 def render(directory, name, values):
     """A template from the release's install/ folder, @KEY@ filled in."""
     text = (Path(directory) / "install" / name).read_text()
+    if "@CREDENTIAL@" in text:
+        provider = values["PROVIDER"]
+        credential = ("" if provider == "script" else
+                      f"LoadCredential={provider}-api-key:{CONFIG_ROOT}/@NAME@/credentials/{provider}-api-key")
+        text = text.replace("@CREDENTIAL@", credential)
     for key, value in values.items():
         text = text.replace(f"@{key}@", value)
     return text
@@ -146,7 +151,7 @@ def read_record(name):
 # -- the host's values ---------------------------------------------------------
 
 # What install accepts (its settings use these), and so all a unit may say.
-PROVIDERS = ("mistral", "openai_compat")
+PROVIDERS = ("mistral", "openai_compat", "openai", "anthropic", "script")
 NAME_PATTERN = r"[a-z][a-z0-9]{0,15}"
 ACCOUNT_PATTERN = r"[a-z_][a-z0-9_-]{0,31}"
 GROUP_PATTERN = r"[a-z_][a-z0-9_-]*"

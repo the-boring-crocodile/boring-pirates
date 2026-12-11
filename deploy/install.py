@@ -58,10 +58,11 @@ SETTINGS = [
     Setting("account", "its Unix account (empty: pirate-NAME)", default="", pattern=f"({ACCOUNT_PATTERN})?"),
     Setting("display-name", "the name it introduces itself with (empty: NAME)", default="",
             pattern=r"[^\n@\"\\]{0,60}"),
-    Setting("provider", "the model API: " + ", ".join(PROVIDERS), default="mistral", pattern="|".join(PROVIDERS)),
+    Setting("provider", "the assignment provider: " + ", ".join(PROVIDERS), default="mistral", pattern="|".join(PROVIDERS)),
     Setting("model", "the model of its default flavour", default="mistral-small-2603", pattern=r"[A-Za-z0-9._:-]+"),
-    Setting("endpoint", "OpenAI-compatible API base URL (required for openai_compat; empty for mistral)", default=""),
+    Setting("endpoint", "API base URL (required for openai_compat; optional for openai and anthropic, a gateway; empty for mistral)", default=""),
     Setting("key-file", "a file with the provider's API key (empty: typed at the terminal)", default=""),
+    Setting("script-command", "absolute path to an installed executable for the script provider only", default=""),
     Setting("groups", "existing groups it also gets, with commas (empty: none)", default="",
             pattern=f"({GROUP_PATTERN}(,{GROUP_PATTERN})*)?"),
     Setting("lab", "also a flavour lab that takes per-call overrides: yes or no", default="no", pattern="yes|no"),
@@ -195,6 +196,7 @@ def look(ctx):
 
 def ready(ctx, settings):
     provider_endpoint(settings["provider"], settings.get("endpoint"))
+    script_command(settings)
     name = ctx.instance
     account = _account(ctx, settings)
     if not os.access(CROCODILE, os.X_OK):
@@ -222,7 +224,7 @@ def ready(ctx, settings):
     if settings["key_file"]:
         with root_input(Path(settings["key_file"]).expanduser().absolute()):
             pass
-    if settings["provider"] == "mistral" and not settings["key_file"] and not key.exists() and not sys.stdin.isatty():
+    if settings["provider"] in ("mistral", "openai", "anthropic") and not settings["key_file"] and not key.exists() and not sys.stdin.isatty():
         raise Failure("the API key: --key-file, or a terminal to type it at")
     _refuse_links_in(_home(account))
     _refuse_retained_paths(name, account)
@@ -241,12 +243,16 @@ def plan(ctx, settings):
     lines = [] if _user(account) else [f"create the system account {account} (own group, nologin, "
                                        f"home {HOMES / account} with work/ and handbook/)"]
     lines += [f"{CLIENTS}: {account} joins (the group is created if missing)",
-              f"{paths['state']} ({account}'s, 0700)",
-              f"the {settings['provider']} key in {paths['credentials']} "
-              + ("from " + settings["key_file"] if settings["key_file"] else
-                 "(kept if there, else local placeholder)" if settings["provider"] == "openai_compat" else
-                 "(kept if there, else typed now)"),
-              f"the Pond: boring-crocodile-admin pirate-add {name} --account {account} --ponds {settings['ponds']}"
+              f"{paths['state']} ({account}'s, 0700)"]
+    command = script_command(settings)
+    if command:
+        lines.append(f"script executable {command} (no provider credential)")
+    else:
+        key_source = ("from " + settings["key_file"] if settings["key_file"] else
+                      "(kept if there, else local placeholder)" if settings["provider"] == "openai_compat" else
+                      "(kept if there, else typed now)")
+        lines.append(f"the {settings['provider']} key in {paths['credentials']} {key_source}")
+    lines += [f"the Pond: boring-crocodile-admin pirate-add {name} --account {account} --ponds {settings['ponds']}"
               " (restarts the controller and every enabled worker)",
               f"{paths['file']}: flavour default, {settings['provider']} {settings['model']}",
               f"units {paths['socket']}, {paths['task']}, {paths['slice']}, {paths['unit']}"
@@ -283,12 +289,14 @@ def _template(ctx, name, values):
 
 def provider_endpoint(provider, value):
     """Validate installer input before host effects; runtime is not installed yet."""
-    if provider == "mistral":
+    if provider in ("mistral", "script"):
         if value not in (None, ""):
-            raise Failure("mistral uses its own API; --endpoint is not accepted")
+            raise Failure(f"{provider} does not accept --endpoint")
         return None
-    if provider != "openai_compat":
+    if provider not in ("openai_compat", "openai", "anthropic"):
         raise Failure("unknown provider")
+    if provider in ("openai", "anthropic") and value in (None, ""):
+        return None  # the provider's own API (its default)
     if not isinstance(value, str) or not value or any(c.isspace() or ord(c) < 32 for c in value):
         raise Failure("--endpoint: an HTTP(S) base URL is required for openai_compat")
     try:
@@ -302,8 +310,37 @@ def provider_endpoint(provider, value):
     return value.rstrip("/")
 
 
+def script_command(settings):
+    """Check the operator's installed script path before host effects."""
+    value = settings.get("script_command", "")
+    if settings["provider"] != "script":
+        if value:
+            raise Failure("--script-command is only for the script provider")
+        return None
+    if settings.get("key_file"):
+        raise Failure("script takes no --key-file")
+    if not os.access("/usr/bin/bwrap", os.X_OK):
+        raise Failure("script needs bubblewrap installed at /usr/bin/bwrap")
+    if not isinstance(value, str) or not Path(value).is_absolute():
+        raise Failure("script requires an absolute --script-command")
+    try:
+        program = Path(value).resolve(strict=True)
+        if not (program.is_relative_to("/usr/bin") or program.is_relative_to("/usr/local/bin")
+                or (program.is_relative_to("/opt") and program.parent != Path("/opt"))):
+            raise Failure("script executable must be installed under /usr/bin, /usr/local/bin or an /opt package")
+        if not program.is_file() or not os.access(program, os.X_OK):
+            raise Failure("script command must be an executable file")
+        for part in (program, *program.parents):
+            info = part.stat()
+            if info.st_uid != 0 or stat.S_IMODE(info.st_mode) & 0o022:
+                raise Failure("script command and its directories must be root-owned and non-writable")
+    except (OSError, RuntimeError) as error:
+        raise Failure(f"script command unavailable: {error}") from None
+    return str(program)
+
+
 def site_document(directory, *, name, home, provider, model, authority, endpoint=None,
-                  lab=False):
+                  lab=False, command=None):
     """The Pirate's config.json: provider at the top, one fixed flavour (default) from
     the release's profile.json with the provider's default settings and its handbook;
     with `lab`, a flavour lab as well: the same model and tools, no handbook, and
@@ -314,6 +351,14 @@ def site_document(directory, *, name, home, provider, model, authority, endpoint
     profile.update(model=model, handbook=str(home / "handbook" / "INSTRUCTIONS.md"))
     if provider == "openai_compat":
         profile[provider] = {"max_tokens": 2048, "reasoning_effort": "none"}
+    elif provider == "openai":
+        profile[provider] = {"max_output_tokens": 8192}
+    elif provider == "anthropic":
+        profile[provider] = {"max_tokens": 32000}
+    elif provider == "script":
+        profile[provider] = {"command": [command]}
+        profile["allowed_tools"] = []
+        profile["allowed_services"] = []
     profiles = {"default": profile}
     if lab:
         profiles["lab"] = {**profile, "handbook": None, "allow_overrides": True}
@@ -352,6 +397,7 @@ def _admit(ctx, name, account, ponds):
 
 def install(ctx, settings):
     endpoint = provider_endpoint(settings["provider"], settings.get("endpoint"))
+    command = script_command(settings)
     name, account = ctx.instance, _account(ctx, settings)
     paths = _paths(name)
     _refuse_links_in(_home(account))  # again, just before the first change
@@ -397,16 +443,18 @@ def install(ctx, settings):
         if not os.path.lexists(home / "handbook" / document):
             _write(home / "handbook" / document, _template(ctx, document, values), 0o644, keeper)
     _directory(paths["state"], user, 0o700)
-    paths["credentials"].mkdir(mode=0o700, parents=True, exist_ok=True)
-    key = paths["credentials"] / f"{settings['provider']}-api-key"
-    if not key.exists():
-        secret = (supplied_key if supplied_key is not None
-                  else "local" if settings["provider"] == "openai_compat"
-                  else getpass.getpass(f"  {settings['provider']} API key for {name} (not shown): "))
-        if not secret.strip():
-            raise Failure("no API key given")
-        _write(key, secret.strip() + "\n", 0o600)
-        ctx.log(f"key stored in {key}")
+    paths["config"].mkdir(mode=0o755, parents=True, exist_ok=True)
+    if command is None:
+        paths["credentials"].mkdir(mode=0o700, parents=True, exist_ok=True)
+        key = paths["credentials"] / f"{settings['provider']}-api-key"
+        if not key.exists():
+            secret = (supplied_key if supplied_key is not None
+                      else "local" if settings["provider"] == "openai_compat"
+                      else getpass.getpass(f"  {settings['provider']} API key for {name} (not shown): "))
+            if not secret.strip():
+                raise Failure("no API key given")
+            _write(key, secret.strip() + "\n", 0o600)
+            ctx.log(f"key stored in {key}")
     ctx.log(f"{home}: work/ and handbook/ ready; {paths['state']} ready")
     callers = _callers(ctx)
     if name in callers:
@@ -419,7 +467,7 @@ def install(ctx, settings):
         site = site_document(ctx.release.directory, name=name, home=home,
                              provider=settings["provider"], model=settings["model"],
                              authority=pond, endpoint=endpoint,
-                             lab=settings.get("lab") == "yes")
+                             lab=settings.get("lab") == "yes", command=command)
         _write(paths["file"], json.dumps(site, indent=2) + "\n", 0o644)
         ctx.log(f"wrote {paths['file']} (yours from now on: more flavours go there)")
     # The account and groups first (the deploy renders the units from them), with no

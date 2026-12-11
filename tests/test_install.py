@@ -246,7 +246,7 @@ def test_settings_are_checked(host):
     with pytest.raises(boring_deploy.Failure):
         host.install.INSTANCE.check("Mo-1")
     with pytest.raises(boring_deploy.Failure):
-        [s for s in host.install.SETTINGS if s.name == "provider"][0].check("openai")
+        [s for s in host.install.SETTINGS if s.name == "provider"][0].check("examplecorp")
 
 
 def installed(host, tmp_path):
@@ -767,7 +767,8 @@ def test_a_seal_that_fails_keeps_the_account(host, pirate, tmp_path):
     assert ("userdel", "pirate-mo") in calls and set(pirate.chowned) == {str(pirate.home), str(pirate.state)}
 
 
-@pytest.mark.parametrize("provider,expected_key", [("mistral", "synthetic-key\n"), ("openai_compat", "local\n")])
+@pytest.mark.parametrize("provider,expected_key", [
+    ("mistral", "synthetic-key\n"), ("openai_compat", "local\n"), ("script", None)])
 def test_install_writes_site_key_and_units(host, tmp_path, monkeypatch, provider, expected_key):
     """install() itself, as the current user: the account and group lookups are faked
     (no root), the Crocodile answers its plan and apply."""
@@ -804,7 +805,11 @@ def test_install_writes_site_key_and_units(host, tmp_path, monkeypatch, provider
     chowned = {}  # recorded, not done: the test cannot give a folder to root
     monkeypatch.setattr(os, "fchown", lambda fd, uid, gid: chowned.__setitem__(
         Path(os.readlink(f"/proc/self/fd/{fd}")).name.removesuffix(".new"), (uid, gid)))
+    if provider == "script":
+        access = os.access
+        monkeypatch.setattr(os, "access", lambda path, mode: path == "/usr/bin/bwrap" or access(path, mode))
     host.install.install(probe, {"ponds": "pond", "account": "", "display_name": "", "provider": provider,
+                                 "script_command": "/usr/bin/true" if provider == "script" else "",
                                  "endpoint": "http://model.example.test:11434/v1" if provider == "openai_compat" else "",
                                  "model": "model-z", "key_file": str(key_file) if provider == "mistral" else "", "groups": "",
                                  "lab": "yes"})
@@ -829,13 +834,19 @@ def test_install_writes_site_key_and_units(host, tmp_path, monkeypatch, provider
     assert lab["allowed_tools"] == default["allowed_tools"]
     assert site["caps"] == {"max_turns": 60, "max_output_tokens": 8192}
     key = host.config / "mo" / "credentials" / f"{provider}-api-key"
-    assert key.read_text() == expected_key
+    if provider == "script":
+        assert not key.parent.exists()
+        assert "LoadCredential=" not in (host.units / "boring-pirate@mo.service").read_text()
+        assert default["script"] == {"command": [str(Path("/usr/bin/true").resolve())]}
+        assert default["allowed_tools"] == default["allowed_services"] == []
+    else:
+        assert key.read_text() == expected_key
+        assert key.stat().st_mode & 0o777 == 0o600
     if provider == "openai_compat":
         assert site["provider_endpoint"] == "http://model.example.test:11434/v1"
         assert site["profiles"]["default"][provider] == {"max_tokens": 2048, "reasoning_effort": "none"}
     else:
         assert "provider_endpoint" not in site
-    assert key.stat().st_mode & 0o777 == 0o600
     assert (host.install.STATE / "boring-pirate-mo").stat().st_mode & 0o777 == 0o700
     assert sorted(p.name for p in host.units.iterdir()) == sorted(UNITS)
     record = json.loads((host.config / "mo" / "rendered.json").read_text())

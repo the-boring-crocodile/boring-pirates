@@ -3,8 +3,6 @@ The transport (requests, retries, stream, errors) is common/chat.py."""
 from __future__ import annotations
 
 import asyncio
-import hashlib
-import json
 import math
 from typing import Any
 from urllib.parse import quote
@@ -100,10 +98,10 @@ class MistralProvider(chat.ChatProvider):
         selected = self.tools()
         body: dict[str, Any] = {"tools": selected, "tool_choice": "auto"} if selected else {"tool_choice": "none"}
         body.update((k, v) for k, v in self.options.items() if k != "stream")
-        # One key per run (its system and first user message): every turn of a run
-        # shares that prefix, so routing them together lets the provider's prompt
-        # cache serve it (cached input is billed at a fraction).
-        body["prompt_cache_key"] = cache_key(messages)
+        # One key per system message (common/chat.py): every turn of every run of a
+        # flavour shares that prefix, so routing them together lets the provider's
+        # prompt cache serve it (cached input is billed at a fraction).
+        body["prompt_cache_key"] = chat.cache_key(messages)
         # Several calls per turn; the assignment loop runs them in order and
         # stops a turn's remaining calls at the first that does not succeed.
         body.update(parallel_tool_calls=True, n=1)
@@ -146,8 +144,3 @@ async def inspect(client: httpx.AsyncClient, model: str, tools: frozenset[str]) 
             "capabilities": sorted(k for k, v in capabilities.items() if v is True),
             "deprecation": deprecation, "replacement": replacement}
     return problems, warnings, info
-
-
-def cache_key(messages: list[dict[str, Any]]) -> str:
-    prefix = json.dumps(messages[:2], sort_keys=True, ensure_ascii=True, default=str)
-    return hashlib.sha256(prefix.encode()).hexdigest()[:32]

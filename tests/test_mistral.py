@@ -8,6 +8,7 @@ import json
 import httpx
 
 from boring_pirates.common import chat
+from boring_pirates.common.images import attach
 from boring_pirates.common.providers import ProviderFailure
 from boring_pirates.mistral import provider as mistral
 import test_pirates as base
@@ -48,6 +49,14 @@ class MistralTest(base.TempCase):
         chat.BACKOFF_SECONDS = (0.01, 0.04)  # short waits for the test
         self.addCleanup(setattr, chat, "BACKOFF_SECONDS", self.backoff)
 
+    async def test_view_image_attachment_keeps_mistral_string(self):
+        messages, seen = [], []
+        url = "data:image/png;base64,AAAA"
+        attach(messages, "image.png", url)
+        async with mocked(OK, seen=seen) as client:
+            await mistral.MistralProvider("model-a", client).complete(messages)
+        self.assertEqual(seen[0][1]["messages"][-1]["content"][1], {"type": "image_url", "image_url": url})
+
     async def test_429_and_5xx_are_retried_and_then_answered(self):
         seen = []
         provider = mistral.MistralProvider("model-a", mocked((429, {"message": "slow down"}), (503, {}), OK, seen=seen))
@@ -87,6 +96,18 @@ class MistralTest(base.TempCase):
                            ("safe_prompt", True), ("presence_penalty", 0.2), ("max_tokens", 8192)):
             self.assertEqual(body[key], value, key)
         self.assertNotIn("frequency_penalty", body)
+
+    async def test_one_cache_key_per_system_message(self):
+        # The key comes from the system message alone: runs of one flavour share it
+        # whatever their prompt; another system text gets another key.
+        seen = []
+        provider = mistral.MistralProvider("model-a", mocked(OK, seen=seen))
+        for system, prompt in (("Handbook A", "First job"), ("Handbook A", "Second job"), ("Handbook B", "First job")):
+            await provider.complete([{"role": "system", "content": system}, {"role": "user", "content": prompt}])
+        first, second, other = (body["prompt_cache_key"] for _, body in seen)
+        self.assertRegex(first, r"^[0-9a-f]{32}$")
+        self.assertEqual(first, second)
+        self.assertNotEqual(first, other)
 
     async def test_a_streamed_answer_and_stream_false(self):
         seen = []
